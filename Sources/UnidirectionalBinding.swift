@@ -137,9 +137,19 @@ extension Signal.Observer {
 		(observer: Signal<Value, Error>.Observer, source: Source) -> Disposable
 		where Source.Value == Value
 	{
-		return source.producer.startWithValues { [weak observer] in
-			observer?.send(value: $0)
+		let disposable = CompositeDisposable()
+		disposable += observer.lifetime.observeEnded(disposable.dispose)
+		disposable += source.producer.start { [weak observer] event in
+			switch event {
+			case let .value(value):
+				observer?.send(value: value)
+			case .completed, .interrupted:
+				disposable.dispose()
+			case .failed:
+				break
+			}
 		}
+		return disposable
 	}
 }
 
