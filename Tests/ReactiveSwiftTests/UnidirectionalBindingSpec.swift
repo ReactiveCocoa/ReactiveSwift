@@ -207,6 +207,213 @@ class UnidirectionalBindingSpec: QuickSpec {
 					sourcePipe.input.send(value: 1)
 					expect(targetProperty.value).to(equal(1))
 				}
+
+				it("should terminate the binding immediately when the observer deinitializes while source is idle") {
+					let sourcePipe = Signal<Int, Never>.pipe()
+					var isDisposed = false
+					var isInterrupted = false
+					weak var weakCapturedObject: Object?
+
+					var observer: Signal<Int, Never>.Observer? = Signal.Observer(value: { _ in })
+					let disposable: Disposable = {
+						let capturedObject = Object()
+						weakCapturedObject = capturedObject
+						return observer! <~ sourcePipe.output.producer
+							.on(
+								interrupted: { isInterrupted = true },
+								disposed: { isDisposed = true },
+								value: { _ in _ = capturedObject }
+							)
+					}()
+
+					expect(disposable.isDisposed) == false
+					expect(isDisposed) == false
+					expect(isInterrupted) == false
+					expect(weakCapturedObject).toNot(beNil())
+
+					observer = nil
+
+					expect(disposable.isDisposed) == true
+					expect(isDisposed) == true
+					expect(isInterrupted) == true
+					expect(weakCapturedObject).to(beNil())
+				}
+
+				it("should terminate the binding when the observer deinitializes even after subsequent emissions") {
+					let sourcePipe = Signal<Int, Never>.pipe()
+					var receivedValues: [Int] = []
+					var isDisposed = false
+
+					var observer: Signal<Int, Never>.Observer? = Signal.Observer(value: { receivedValues.append($0) })
+					let disposable = observer! <~ sourcePipe.output.producer.on(disposed: { isDisposed = true })
+
+					sourcePipe.input.send(value: 1)
+					expect(receivedValues) == [1]
+					expect(disposable.isDisposed) == false
+					expect(isDisposed) == false
+
+					observer = nil
+
+					expect(disposable.isDisposed) == true
+					expect(isDisposed) == true
+
+					sourcePipe.input.send(value: 2)
+					expect(receivedValues) == [1]
+					expect(disposable.isDisposed) == true
+				}
+
+				it("should terminate the binding when a pipe input observer deinitializes") {
+					let sourcePipe = Signal<Int, Never>.pipe()
+					let targetOutput: Signal<Int, Never>
+					var targetInput: Signal<Int, Never>.Observer?
+					(targetOutput, targetInput) = Signal<Int, Never>.pipe()
+
+					var receivedValues: [Int] = []
+					var isTargetInterrupted = false
+					var isSourceDisposed = false
+
+					targetOutput.observe { event in
+						switch event {
+						case let .value(value):
+							receivedValues.append(value)
+						case .interrupted:
+							isTargetInterrupted = true
+						case .completed, .failed:
+							break
+						}
+					}
+
+					let disposable = targetInput! <~ sourcePipe.output.producer.on(disposed: { isSourceDisposed = true })
+
+					sourcePipe.input.send(value: 1)
+					expect(receivedValues) == [1]
+					expect(disposable.isDisposed) == false
+					expect(isSourceDisposed) == false
+					expect(isTargetInterrupted) == false
+
+					targetInput = nil
+
+					expect(disposable.isDisposed) == true
+					expect(isSourceDisposed) == true
+					expect(isTargetInterrupted) == true
+
+					sourcePipe.input.send(value: 2)
+					expect(receivedValues) == [1]
+				}
+
+				it("should stop forwarding values when manually disposed without terminating the observer") {
+					let sourcePipe = Signal<Int, Never>.pipe()
+					var receivedEvents: [Signal<Int, Never>.Event] = []
+					var isSourceDisposed = false
+
+					let observer = Signal<Int, Never>.Observer { receivedEvents.append($0) }
+					let disposable = observer <~ sourcePipe.output.producer.on(disposed: { isSourceDisposed = true })
+
+					sourcePipe.input.send(value: 1)
+					expect(receivedEvents) == [.value(1)]
+
+					disposable.dispose()
+					expect(disposable.isDisposed) == true
+					expect(isSourceDisposed) == true
+
+					sourcePipe.input.send(value: 2)
+					expect(receivedEvents) == [.value(1)]
+
+					observer.send(value: 3)
+					expect(receivedEvents) == [.value(1), .value(3)]
+				}
+
+				it("should terminate the binding when source completes without forwarding completed to the observer") {
+					let sourcePipe = Signal<Int, Never>.pipe()
+					var receivedEvents: [Signal<Int, Never>.Event] = []
+
+					let observer = Signal<Int, Never>.Observer { receivedEvents.append($0) }
+					let disposable = observer <~ sourcePipe.output
+
+					sourcePipe.input.send(value: 1)
+					sourcePipe.input.sendCompleted()
+
+					expect(disposable.isDisposed) == true
+					expect(receivedEvents) == [.value(1)]
+				}
+
+				it("should not deadlock when the observer deinitializes synchronously during value emission") {
+					let sourcePipe = Signal<Int, Never>.pipe()
+					var isDisposed = false
+					var receivedValues: [Int] = []
+					var observer: Signal<Int, Never>.Observer?
+
+					observer = Signal.Observer(value: { value in
+						receivedValues.append(value)
+						if value == 1 {
+							observer = nil
+						}
+					})
+
+					let disposable = observer! <~ sourcePipe.output.producer.on(disposed: { isDisposed = true })
+
+					sourcePipe.input.send(value: 1)
+					expect(receivedValues) == [1]
+					expect(disposable.isDisposed) == true
+					expect(isDisposed) == true
+
+					sourcePipe.input.send(value: 2)
+					expect(receivedValues) == [1]
+				}
+
+				it("should handle concurrent bindings to the same observer safely") {
+					let receivedCount = Atomic(0)
+					var observer: Signal<Int, Never>.Observer? = Signal.Observer(value: { _ in
+						receivedCount.modify { $0 += 1 }
+					})
+
+					let iterations = 64
+					let pipes = (0..<iterations).map { _ in Signal<Int, Never>.pipe() }
+					let disposables = Atomic<[Disposable]>([])
+
+					DispatchQueue.concurrentPerform(iterations: iterations) { index in
+						let pipe = pipes[index]
+						let disposable = observer! <~ pipe.output
+						disposables.modify { $0.append(disposable) }
+						pipe.input.send(value: index)
+						if index.isMultiple(of: 3) {
+							pipe.input.sendCompleted()
+						} else if index.isMultiple(of: 3) == false && index % 3 == 1 {
+							disposable.dispose()
+						}
+					}
+
+					expect(receivedCount.value) == iterations
+
+					observer = nil
+
+					for disposable in disposables.value {
+						expect(disposable.isDisposed) == true
+					}
+				}
+
+				it("should release resources for completed or disposed bindings before observer deinitializes") {
+					let observer = Signal<Int, Never>.Observer(value: { _ in })
+					var weakObjects: [() -> Object?] = []
+
+					for index in 0..<200 {
+						let pipe = Signal<Int, Never>.pipe()
+						let object = Object()
+						weakObjects.append { [weak object] in object }
+
+						let disposable = observer <~ pipe.output.producer.on(value: { _ in _ = object })
+						if index.isMultiple(of: 2) {
+							pipe.input.sendCompleted()
+						} else {
+							disposable.dispose()
+						}
+						expect(disposable.isDisposed) == true
+					}
+
+					for getter in weakObjects {
+						expect(getter()).to(beNil())
+					}
+				}
 			}
 		}
 	}

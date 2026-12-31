@@ -6,6 +6,8 @@
 //  Copyright © 2015 GitHub. All rights reserved.
 //
 
+private let observerLifetimeLock = Lock.make()
+
 extension Signal {
 	/// An Observer is a simple wrapper around a function which can receive Events
 	/// (typically from a Signal).
@@ -15,6 +17,23 @@ extension Signal {
 
 		/// Whether the observer should send an `interrupted` event as it deinitializes.
 		private let interruptsOnDeinit: Bool
+
+		/// Lazily allocated lifetime token for observing the deinitialization of `self`.
+		private var lifetimeToken: Lifetime.Token?
+
+		/// A `Lifetime` that ends when `self` deinitializes.
+		internal var lifetime: Lifetime {
+			observerLifetimeLock.lock()
+			let token: Lifetime.Token
+			if let existing = lifetimeToken {
+				token = existing
+			} else {
+				token = Lifetime.Token()
+				lifetimeToken = token
+			}
+			observerLifetimeLock.unlock()
+			return Lifetime(token)
+		}
 
 		/// An initializer that accepts a closure accepting an event for the
 		/// observer.
@@ -83,6 +102,8 @@ extension Signal {
 		}
 
 		deinit {
+			lifetimeToken?.dispose()
+
 			if interruptsOnDeinit {
 				// Since `Signal` would ensure that only one terminal event would ever be
 				// sent for any given `Signal`, we do not need to assert any condition
